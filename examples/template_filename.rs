@@ -1,4 +1,4 @@
-//! Demonstrates custom log filename templates using chrono strftime tokens.
+//! Demonstrates custom log filename templates using strftime tokens.
 //!
 //! When the filename contains `%Y`, `%m`, `%d`, `%H`, or `%M`, logroller
 //! treats it as a format string and renders the rotation-boundary timestamp

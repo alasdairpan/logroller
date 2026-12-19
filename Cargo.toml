@@ -1,22 +1,21 @@
 [package]
-authors = ["Alasdair Pan <alasdairpan@gmail.com>"]
 categories = ["development-tools::debugging"]
 description = "A feature-rich log rotation library with timezone support, flexible rotation strategies, and compression, integrating seamlessly with the tracing ecosystem."
 documentation = "https://docs.rs/logroller/"
 edition = "2021"
-rust-version = "1.71"
+rust-version = "1.88"
 keywords = ["logging", "tracing", "tracing-appender"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 name = "logroller"
 readme = "README.md"
 repository = "https://github.com/alasdairpan/logroller/"
-version = "0.1.12"
+version = "0.2.0"
 
 [workspace.dependencies]
 tracing-subscriber = {version = "0.3"}
 
 [dependencies]
-chrono = "0.4"
+jiff = "1"
 flate2 = "1.0"
 regex = "1"
 thiserror = "1.0"
