@@ -5,7 +5,23 @@ All notable changes to LogRoller will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
+
+### Changed
+
+- Replace `chrono` with `jiff`; MSRV raised from 1.71 to 1.88
+- `TimeZone::Local` now follows daylight saving transitions instead of
+  freezing the offset at build time
+- `LogRollerError` is now `#[non_exhaustive]`
+- Unmaintained `chrono` dependency removed
+
+### Breaking
+
+- `TimeZone::Fix(FixedOffset)` changed to
+  `TimeZone::Fix { offset_seconds: i32 }`, removing `chrono` from the
+  public API
+- `LogRollerError::GetNaiveTimeFailed` removed; replaced by
+  `NextRotationTimeFailed(String)` and `InvalidTimeZoneOffset(i32)`
 
 ## [0.1.12] - 2026-07-01
 
@@ -158,7 +174,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MakeWriter` implementation for `tracing_subscriber::fmt::writer`
 - Example: LogRoller with the `tracing` ecosystem
 
-[Unreleased]: https://github.com/alasdairpan/logroller/compare/0.1.12...HEAD
+[0.2.0]: https://github.com/alasdairpan/logroller/compare/0.1.12...0.2.0
 [0.1.12]: https://github.com/alasdairpan/logroller/compare/0.1.11...0.1.12
 [0.1.11]: https://github.com/alasdairpan/logroller/compare/0.1.10...0.1.11
 [0.1.10]: https://github.com/alasdairpan/logroller/compare/0.1.9...0.1.10

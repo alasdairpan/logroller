@@ -1,26 +1,20 @@
-# LogRoller 🪵
+# LogRoller
 
 [![Crates.io](https://img.shields.io/crates/v/logroller)](https://crates.io/crates/logroller)
 [![Docs.rs](https://docs.rs/logroller/badge.svg)](https://docs.rs/logroller)
 [![License](https://img.shields.io/crates/l/logroller)](https://img.shields.io/crates/l/logroller)
 [![CI Status](https://github.com/alasdairpan/logroller/actions/workflows/ci.yml/badge.svg)](https://github.com/alasdairpan/logroller/actions/workflows/ci.yml)
 
-LogRoller is a Rust library for efficient log writing and file rotation. It provides a simple API for writing logs to files and automatically rotating them based on size or time. It works seamlessly with the `tracing-appender` crate for use with the `tracing` framework.
+LogRoller is a Rust library for efficient log writing and file rotation. It
+provides a simple API for writing logs to files and automatically rotating
+them based on size or time. It works seamlessly with the `tracing-appender`
+crate for use with the `tracing` framework.
 
-## Table of Contents
+> **0.2.0 breaking change:** `TimeZone::Fix` now takes
+> `{ offset_seconds: i32 }`, `LogRollerError` variants changed, and
+> `TimeZone::Local` follows DST. See [CHANGELOG](CHANGELOG.md).
 
-- [Features](#features-)
-- [Installation](#installation-)
-- [Usage](#usage-)
-  - [Basic Logger](#1-use-logroller-as-a-simple-logger)
-  - [With Tracing Framework](#2-use-logroller-with-tracing-and-tracing-appender)
-- [Configuration Options](#configuration-options-)
-- [Advanced Examples](#advanced-examples-)
-- [Performance Considerations](#performance-considerations-)
-- [Troubleshooting](#troubleshooting-)
-- [Contributing](#contributing-)
-
-## Features ✨
+## Features
 
 - **Log Writing**: Write logs to files with ease using standard Write trait implementation
 - **File Rotation**:
@@ -34,25 +28,28 @@ LogRoller is a Rust library for efficient log writing and file rotation. It prov
   - Support for UTC, local, or custom time zones
   - Consistent log timing across different deployment environments
 - **Thread-safe**: Designed for safe concurrent usage with proper locking mechanisms
-- **Tracing Support**: Seamless integration with [tracing](https://github.com/tokio-rs/tracing) - use LogRoller directly as an appender with [tracing-appender](https://crates.io/crates/tracing-appender)
-- **Compression**: Automatic compression for rotated log files (Gzip included, XZ with `xz` feature)
+- **Tracing Support**: Seamless integration with
+  [tracing](https://github.com/tokio-rs/tracing) - use LogRoller directly as
+  an appender with [tracing-appender](https://crates.io/crates/tracing-appender)
+- **Compression**: Automatic compression for rotated log files (Gzip
+  included, XZ with `xz` feature)
 
-## Installation 📦
+## Installation
 
 Add `logroller` to your `Cargo.toml`:
 
-**MSRV:** Rust 1.71+
+**MSRV:** Rust 1.88+
 
 ```toml
 # For basic logging or with tracing framework
 [dependencies]
-logroller = "0.1"
+logroller = "0.2"
 
 # Enable XZ compression support (optional)
-logroller = { version = "0.1", features = ["xz"] }
+logroller = { version = "0.2", features = ["xz"] }
 ```
 
-## Usage 🚀
+## Usage
 
 ### 1. Use `logroller` as a simple logger
 
@@ -110,16 +107,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Configuration Options 🔧
+## Configuration Options
 
 ### Rotation Strategies
 
 ```rust
 // Size-based rotation
-Rotation::SizeBased(RotationSize::Bytes(1_000_000))  // 1MB in bytes
-Rotation::SizeBased(RotationSize::KB(1_000))        // 1MB in KB
-Rotation::SizeBased(RotationSize::MB(1))            // 1MB
-Rotation::SizeBased(RotationSize::GB(1))            // 1GB
+Rotation::SizeBased(RotationSize::Bytes(1_048_576))  // 1 MiB in bytes
+Rotation::SizeBased(RotationSize::KB(1_024))         // 1 MiB in KB
+Rotation::SizeBased(RotationSize::MB(1))             // 1 MiB
+Rotation::SizeBased(RotationSize::GB(1))             // 1 GiB
 
 // Time-based rotation
 Rotation::AgeBased(RotationAge::Minutely)  // Rotate every minute
@@ -130,8 +127,6 @@ Rotation::AgeBased(RotationAge::Daily)     // Rotate at midnight
 ### Time Zones
 
 ```rust
-use chrono::FixedOffset;
-
 // UTC time zone
 .time_zone(TimeZone::UTC)
 
@@ -139,7 +134,7 @@ use chrono::FixedOffset;
 .time_zone(TimeZone::Local)
 
 // Custom time zone (e.g., UTC+8)
-.time_zone(TimeZone::Fix(FixedOffset::east_opt(8 * 3600).unwrap()))
+.time_zone(TimeZone::Fix { offset_seconds: 8 * 3600 })
 ```
 
 ### File Management
@@ -155,7 +150,7 @@ use chrono::FixedOffset;
 .file_mode(0o644)  // rw-r--r-- permissions
 ```
 
-## Advanced Examples 🔍
+## Advanced Examples
 
 ### High-frequency Logging with Compression
 
@@ -182,11 +177,12 @@ let logger = LogRollerBuilder::new("./logs", "large_app.log")
 
 ### XZ Compression (Feature Flag)
 
-XZ compression provides the highest compression ratios but requires enabling the `xz` feature:
+XZ compression provides the highest compression ratios but requires enabling
+the `xz` feature:
 
 ```rust
 // Cargo.toml
-// logroller = { version = "0.1", features = ["xz"] }
+// logroller = { version = "0.2", features = ["xz"] }
 
 use logroller::{Compression, LogRollerBuilder, Rotation, RotationAge};
 
@@ -209,21 +205,30 @@ let mut logger = LogRollerBuilder::new("./logs", "graceful.log")
     .build()?;
 ```
 
-- LogRoller provides graceful shutdown functionality to ensure proper cleanup of background operations: (default is `false`)
-- When `graceful_shutdown` is `true`, `flush()` waits for background compression threads to complete
-- When `graceful_shutdown` is `false` (default), `flush()` returns immediately without waiting
-- Setting to `false` prevents potential hangs during shutdown but may cause compression corruption
+- LogRoller provides graceful shutdown functionality to ensure proper cleanup
+  of background operations: (default is `false`)
+- When `graceful_shutdown` is `true`, `flush()` waits for background
+  compression threads to complete
+- When `graceful_shutdown` is `false` (default), `flush()` returns immediately
+  without waiting
+- Setting to `false` prevents potential hangs during shutdown but may cause
+  compression corruption
 
-## Performance Considerations 🚀
+## Performance Considerations
 
 - Use `tracing-appender::non_blocking` for non-blocking log writes
 - Enable compression for rotated files to save disk space
 - Consider time-based rotation for predictable file sizes
-- Use appropriate rotation sizes to balance between file handling overhead and disk usage
-- XZ compression: Provides highest compression ratios but uses more CPU and memory. On some low memory devices (etc. Embedded Devices), high ratios may fail to start compression. [More info](https://man.archlinux.org/man/xz.1.en#:~:text=The%20following%20table%20summarises%20the%20features%20of%20the%20presets%3A) (enable with `xz` feature)
+- Use appropriate rotation sizes to balance between file handling overhead
+  and disk usage
+- XZ compression: Provides highest compression ratios but uses more CPU and
+  memory. On some low memory devices (etc. Embedded Devices), high ratios
+  may fail to start compression.
+  [More info](https://man.archlinux.org/man/xz.1.en#:~:text=The%20following%20table%20summarises%20the%20features%20of%20the%20presets%3A)
+  (enable with `xz` feature)
 - Set reasonable `max_keep_files` to prevent excessive disk usage
 
-## Troubleshooting 🔧
+## Troubleshooting
 
 Common issues and solutions:
 
@@ -242,22 +247,6 @@ Common issues and solutions:
    - Use `TimeZone::UTC` for consistent timing across different environments
    - Be aware of daylight saving time changes when using local time
 
-## Contributing 🤝
+## License
 
-Contributions are welcome! Here's how you can help:
-
-1. Fork the repository
-2. Create a new branch for your feature
-3. Add tests for new functionality
-4. Submit a pull request
-
-Please ensure your code:
-
-- Follows the existing code style
-- Includes appropriate documentation
-- Contains tests for new functionality
-- Updates the README.md if needed
-
-## License 📄
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).

@@ -45,8 +45,12 @@
 //! }
 //! ```
 use {
-    chrono::{DateTime, FixedOffset, Local, NaiveTime, Timelike, Utc},
     flate2::write::GzEncoder,
+    jiff::{
+        civil,
+        tz::{AmbiguousOffset, Offset, TimeZone as JiffTimeZone},
+        ToSpan, ZonedDateTime,
+    },
     regex::Regex,
     std::{
         fmt::Debug,
@@ -73,6 +77,17 @@ struct PostRotationJob {
     log_path: PathBuf,
     /// Snapshot of the configuration at rotation time.
     meta: LogRollerMeta,
+}
+
+/// Resolve a civil time to a concrete instant.
+fn resolve_boundary(tz: &JiffTimeZone, civil: civil::DateTime) -> Result<ZonedDateTime, LogRollerError> {
+    let ambiguous = tz.to_ambiguous_zoned_datetime(civil);
+    let resolved = match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } => ambiguous.unambiguous(),
+        AmbiguousOffset::Gap { .. } => ambiguous.compatible(),
+        AmbiguousOffset::Fold { .. } => ambiguous.earlier(),
+    };
+    resolved.map_err(|err| LogRollerError::NextRotationTimeFailed(err.to_string()))
 }
 
 /// Extract a human-readable message from a thread panic payload.
@@ -235,7 +250,6 @@ impl Compression {
 /// # Examples
 /// ```
 /// use logroller::TimeZone;
-/// use chrono::FixedOffset;
 ///
 /// // Use UTC time for global deployments
 /// let utc = TimeZone::UTC;
@@ -244,7 +258,7 @@ impl Compression {
 /// let local = TimeZone::Local;
 ///
 /// // Use a fixed offset for a specific region (e.g., UTC+8 for China)
-/// let china = TimeZone::Fix(FixedOffset::east_opt(8 * 3600).unwrap());
+/// let china = TimeZone::Fix { offset_seconds: 8 * 3600 };
 /// ```
 #[derive(Debug, Clone)]
 pub enum TimeZone {
@@ -257,7 +271,10 @@ pub enum TimeZone {
     /// Use a fixed time zone offset. Useful for targeting specific regions or
     /// when you need logs to match a particular time zone regardless of where
     /// the application runs.
-    Fix(FixedOffset),
+    Fix {
+        /// Offset from UTC in seconds, range -93599..=93599.
+        offset_seconds: i32,
+    },
 }
 
 /// Specifies how frequently log files should be rotated when using age-based
@@ -322,10 +339,10 @@ struct LogRollerMeta {
     /// certain size) or age-based (rotate at specific time intervals).
     rotation: Rotation,
     /// The time zone used for age-based rotation timing and log file naming.
-    /// This is stored as a FixedOffset to ensure consistent timing behavior.
-    /// For UTC or local time zones, this is converted from the respective time
-    /// zone at initialization.
-    time_zone: FixedOffset,
+    /// Local time zones follow daylight saving transitions.
+    time_zone: JiffTimeZone,
+    /// Time zone choice from the builder that has not been resolved yet.
+    pending_time_zone: Option<TimeZone>,
     /// The compression type for the log files.
     compression: Option<Compression>,
     /// The maximum number of log files to keep.
@@ -360,7 +377,7 @@ struct LogRollerState {
     /// subsequent rotation's index-shifting dance.
     next_pending_sequence: u64,
     /// The next time for age-based rotation.
-    next_age_based_time: DateTime<FixedOffset>,
+    next_age_based_time: ZonedDateTime,
     /// The current file path.
     curr_file_path: PathBuf,
     /// The current file size in bytes.
@@ -435,7 +452,8 @@ impl LogRoller {
     ///
     /// For size-based rotation this compares `current_size + pending_bytes`
     /// against the threshold. For age-based rotation it checks whether the
-    /// current time has passed the next scheduled rotation boundary.
+    /// current time has reached or passed the next scheduled rotation
+    /// boundary.
     ///
     /// Returns `Some(new_log_path)` if rotation is needed, or `None` otherwise.
     #[inline]
@@ -450,9 +468,8 @@ impl LogRoller {
             }
             Rotation::AgeBased(rotation_age) => {
                 let now = meta.now();
-                let next_time = state.next_age_based_time;
-                if now >= next_time {
-                    return Some(meta.get_next_age_based_log_path(rotation_age, &next_time));
+                if now >= state.next_age_based_time {
+                    return Some(meta.get_next_age_based_log_path(rotation_age, &state.next_age_based_time));
                 }
             }
         }
@@ -516,27 +533,18 @@ impl LogRoller {
 
 impl LogRollerMeta {
     /// Get the current time in the specified time zone.
-    fn now(&self) -> DateTime<FixedOffset> {
-        Utc::now().with_timezone(&self.time_zone)
-    }
-
-    /// Replace the time in the datetime with the specified time.
-    /// # Arguments
-    /// * `base_datetime` - The base datetime.
-    /// * `time_to_replaced` - The time to be replaced.
-    /// # Returns
-    /// The datetime with the time replaced.
-    #[allow(deprecated)]
-    fn replace_time(&self, base_datetime: DateTime<FixedOffset>, time_to_replaced: NaiveTime) -> DateTime<FixedOffset> {
-        DateTime::<FixedOffset>::from_local(
-            base_datetime.date_naive().and_time(time_to_replaced),
-            *base_datetime.offset(),
-        )
+    fn now(&self) -> ZonedDateTime {
+        ZonedDateTime::now().with_time_zone(self.time_zone.clone())
     }
 
     /// Get the next time for the log file rotation.
-    /// This function will return the next time for the log file rotation based
-    /// on the rotation age.
+    ///
+    /// Starts from the start of the current rotation period and advances one
+    /// period at a time until the resolved instant is strictly after
+    /// `base_datetime`. In a DST gap the boundary shifts to the first valid
+    /// instant after the gap. In a DST fold it resolves to the earlier
+    /// occurrence, and duplicate wall-clock boundaries are skipped by
+    /// advancing past the fold.
     /// # Arguments
     /// * `base_datetime` - The base datetime.
     /// * `rotation_age` - The rotation age.
@@ -544,30 +552,34 @@ impl LogRollerMeta {
     /// The next time for the log file rotation.
     fn next_time(
         &self,
-        base_datetime: DateTime<FixedOffset>,
+        base_datetime: ZonedDateTime,
         rotation_age: RotationAge,
-    ) -> Result<DateTime<FixedOffset>, LogRollerError> {
-        match rotation_age {
-            RotationAge::Minutely => {
-                let d = base_datetime + chrono::Duration::minutes(1);
-                Ok(self.replace_time(
-                    d,
-                    NaiveTime::from_hms_opt(d.hour(), d.minute(), 0).ok_or(LogRollerError::GetNaiveTimeFailed)?,
-                ))
+    ) -> Result<ZonedDateTime, LogRollerError> {
+        let civil_base = base_datetime.datetime();
+        let truncated = match &rotation_age {
+            RotationAge::Minutely => civil_base.with().second(0).subsec_nanosecond(0).build(),
+            RotationAge::Hourly => civil_base.with().minute(0).second(0).subsec_nanosecond(0).build(),
+            RotationAge::Daily => civil_base
+                .with()
+                .hour(0)
+                .minute(0)
+                .second(0)
+                .subsec_nanosecond(0)
+                .build(),
+        }
+        .map_err(|err| LogRollerError::NextRotationTimeFailed(err.to_string()))?;
+
+        let mut next = truncated;
+        loop {
+            next = match &rotation_age {
+                RotationAge::Minutely => next.checked_add(1.minute()),
+                RotationAge::Hourly => next.checked_add(1.hour()),
+                RotationAge::Daily => next.checked_add(1.day()),
             }
-            RotationAge::Hourly => {
-                let d = base_datetime + chrono::Duration::hours(1);
-                Ok(self.replace_time(
-                    d,
-                    NaiveTime::from_hms_opt(d.hour(), 0, 0).ok_or(LogRollerError::GetNaiveTimeFailed)?,
-                ))
-            }
-            RotationAge::Daily => {
-                let d = base_datetime + chrono::Duration::days(1);
-                Ok(self.replace_time(
-                    d,
-                    NaiveTime::from_hms_opt(0, 0, 0).ok_or(LogRollerError::GetNaiveTimeFailed)?,
-                ))
+            .map_err(|err| LogRollerError::NextRotationTimeFailed(err.to_string()))?;
+            let resolved = resolve_boundary(base_datetime.time_zone(), next)?;
+            if resolved > base_datetime {
+                return Ok(resolved);
             }
         }
     }
@@ -1033,7 +1045,8 @@ impl LogRollerMeta {
             rotation: Rotation::AgeBased(RotationAge::Daily),
             compression: None,
             max_keep_files: None,
-            time_zone: Local::now().offset().to_owned(),
+            time_zone: JiffTimeZone::system(),
+            pending_time_zone: None,
             suffix: None,
             file_mode: None,
             graceful_shutdown: false,
@@ -1203,10 +1216,10 @@ impl LogRollerMeta {
     }
 
     /// Get the next log file path based on the rotation age.
-    fn get_next_age_based_log_path(&self, rotation_age: &RotationAge, datetime: &DateTime<FixedOffset>) -> PathBuf {
+    fn get_next_age_based_log_path(&self, rotation_age: &RotationAge, datetime: &ZonedDateTime) -> PathBuf {
         let mut tf = if self.is_filename_template {
             datetime
-                .format(self.filename.as_path().to_string_lossy().as_ref())
+                .strftime(self.filename.as_path().to_string_lossy().as_ref())
                 .to_string()
         } else {
             let pattern = match rotation_age {
@@ -1215,7 +1228,7 @@ impl LogRollerMeta {
                 RotationAge::Daily => "%Y-%m-%d",
             };
             datetime
-                .format(&format!("{}.{pattern}", self.filename.as_path().to_string_lossy()))
+                .strftime(&format!("{}.{pattern}", self.filename.as_path().to_string_lossy()))
                 .to_string()
         };
         if let Some(suffix) = &self.suffix {
@@ -1244,13 +1257,16 @@ impl LogRollerMeta {
 
 /// Errors that can occur when using the log roller.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LogRollerError {
     #[error("Failed to create directory '{0}': {1}")]
     CreateDirectoryFailed(PathBuf, String),
     #[error("Failed to create file '{0}': {1}")]
     CreateFileFailed(PathBuf, String),
-    #[error("Failed to get native time: Invalid time format")]
-    GetNaiveTimeFailed,
+    #[error("Failed to compute next rotation time: {0}")]
+    NextRotationTimeFailed(String),
+    #[error("Invalid time zone offset: {0} seconds (must be within -93599..=93599)")]
+    InvalidTimeZoneOffset(i32),
     #[error("Invalid rotation type: {0}")]
     InvalidRotationType(String),
     #[error("Failed to get next file path for '{0}'")]
@@ -1341,8 +1357,8 @@ impl LogRollerBuilder {
     /// * `directory` - The directory where the log files are stored.
     /// * `filename` - The name of the log file.
     ///
-    /// For age-based rotation, the filename may contain a subset of chrono
-    /// [strftime tokens](https://docs.rs/chrono/latest/chrono/format/strftime/index.html)
+    /// For age-based rotation, the filename may contain a subset of
+    /// [strftime tokens](https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html)
     /// to control how timestamps appear in rotated file names (only `%Y`, `%m`, `%d`, `%H`,
     /// `%M`, `%S` are supported).
     ///
@@ -1359,11 +1375,7 @@ impl LogRollerBuilder {
     pub fn time_zone(self, time_zone: TimeZone) -> Self {
         Self {
             meta: LogRollerMeta {
-                time_zone: match time_zone {
-                    TimeZone::UTC => Utc::now().fixed_offset().offset().to_owned(),
-                    TimeZone::Local => Local::now().offset().to_owned(),
-                    TimeZone::Fix(fixed_offset) => fixed_offset,
-                },
+                pending_time_zone: Some(time_zone),
                 ..self.meta
             },
         }
@@ -1442,6 +1454,16 @@ impl LogRollerBuilder {
 
     /// Build the log roller.
     pub fn build(mut self) -> Result<LogRoller, LogRollerError> {
+        if let Some(choice) = self.meta.pending_time_zone.take() {
+            self.meta.time_zone = match choice {
+                TimeZone::UTC => JiffTimeZone::UTC,
+                TimeZone::Local => JiffTimeZone::system(),
+                TimeZone::Fix { offset_seconds } => Offset::from_seconds(offset_seconds)
+                    .map(JiffTimeZone::fixed)
+                    .map_err(|_| LogRollerError::InvalidTimeZoneOffset(offset_seconds))?,
+            };
+        }
+
         // Detect and validate strftime templates in the filename.
         // Templates only apply to age-based rotation.
         let filename_str = self.meta.filename.as_path().to_string_lossy();
@@ -1506,8 +1528,9 @@ impl LogRollerBuilder {
 
 #[allow(clippy::io_other_error)]
 impl io::Write for LogRoller {
-    /// Write a buffer to the log file, rotating first if the pending data would
-    /// exceed the threshold.
+    /// Write a buffer to the log file, rotating first if the rotation
+    /// condition is met: the size threshold would be reached, or the next
+    /// age-based boundary has been reached.
     ///
     /// Rotation happens **before** the write so messages land in the correct
     /// file for their time period. Post-rotation work (compression, archive
@@ -1593,3 +1616,117 @@ impl Drop for LogRoller {
     note = "Use LogRoller directly as an appender with tracing_appender::non_blocking"
 )]
 type _TracingFeatureIsDeprecated = ();
+
+#[cfg(test)]
+mod tests {
+    use {super::*, jiff::civil::date};
+
+    fn new_york() -> JiffTimeZone {
+        JiffTimeZone::get("America/New_York").expect("bundled tzdb has America/New_York")
+    }
+
+    fn meta() -> LogRollerMeta {
+        LogRollerMeta::new(".", "test.log")
+    }
+
+    #[test]
+    fn resolve_boundary_shifts_gap_forward() {
+        let tz = new_york();
+        let resolved = resolve_boundary(&tz, date(2027, 3, 14).at(2, 0, 0, 0)).unwrap();
+        assert_eq!(resolved.datetime(), date(2027, 3, 14).at(3, 0, 0, 0));
+        assert_eq!(resolved.offset(), Offset::from_hours(-4).unwrap());
+    }
+
+    #[test]
+    fn resolve_boundary_picks_earlier_fold_occurrence() {
+        let tz = new_york();
+        let civil = date(2027, 11, 7).at(1, 30, 0, 0);
+        let resolved = resolve_boundary(&tz, civil).unwrap();
+        assert_eq!(resolved.datetime(), civil);
+        assert_eq!(resolved.offset(), Offset::from_hours(-4).unwrap());
+    }
+
+    #[test]
+    fn resolve_boundary_passes_through_unambiguous() {
+        let tz = new_york();
+        let civil = date(2027, 7, 15).at(17, 30, 0, 0);
+        let resolved = resolve_boundary(&tz, civil).unwrap();
+        assert_eq!(resolved.datetime(), civil);
+    }
+
+    #[test]
+    fn next_time_gap_minutely() {
+        let tz = new_york();
+        let base = resolve_boundary(&tz, date(2027, 3, 14).at(1, 59, 30, 0)).unwrap();
+        let next = meta().next_time(base, RotationAge::Minutely).unwrap();
+        assert_eq!(next.datetime(), date(2027, 3, 14).at(3, 0, 0, 0));
+    }
+
+    #[test]
+    fn next_time_gap_hourly() {
+        let tz = new_york();
+        let base = resolve_boundary(&tz, date(2027, 3, 14).at(1, 59, 30, 0)).unwrap();
+        let next = meta().next_time(base, RotationAge::Hourly).unwrap();
+        assert_eq!(next.datetime(), date(2027, 3, 14).at(3, 0, 0, 0));
+    }
+
+    #[test]
+    fn next_time_fold_second_pass_minutely_is_future() {
+        let tz = new_york();
+        let base = tz
+            .to_ambiguous_zoned_datetime(date(2027, 11, 7).at(1, 30, 10, 0))
+            .later()
+            .unwrap();
+        let next = meta().next_time(base.clone(), RotationAge::Minutely).unwrap();
+        assert!(next > base);
+        assert_eq!(next.datetime(), date(2027, 11, 7).at(2, 0, 0, 0));
+    }
+
+    #[test]
+    fn next_time_fold_hourly_skips_repeated_hour() {
+        let tz = new_york();
+        let base = resolve_boundary(&tz, date(2027, 11, 7).at(1, 30, 0, 0)).unwrap();
+        let next = meta().next_time(base, RotationAge::Hourly).unwrap();
+        assert_eq!(next.datetime(), date(2027, 11, 7).at(2, 0, 0, 0));
+    }
+
+    #[test]
+    fn next_time_minutely_truncates_fractional_seconds() {
+        let tz = JiffTimeZone::UTC;
+        let base = date(2027, 7, 15)
+            .at(10, 30, 45, 123_456_789)
+            .to_zoned_datetime(tz)
+            .unwrap();
+        let next = meta().next_time(base, RotationAge::Minutely).unwrap();
+        assert_eq!(next.datetime(), date(2027, 7, 15).at(10, 31, 0, 0));
+    }
+
+    #[test]
+    fn build_rejects_out_of_range_fixed_offset() {
+        let dir = std::env::temp_dir();
+        let err = match LogRollerBuilder::new(dir.clone(), PathBuf::from("logroller-invalid-offset.log"))
+            .time_zone(TimeZone::Fix {
+                offset_seconds: 100_000,
+            })
+            .build()
+        {
+            Ok(_) => panic!("expected invalid offset error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, LogRollerError::InvalidTimeZoneOffset(100_000)));
+    }
+
+    #[test]
+    fn build_accepts_second_level_fixed_offset() {
+        let dir = std::env::temp_dir().join("logroller-fix-seconds-test");
+        let _ = fs::remove_dir_all(&dir);
+        let built = LogRollerBuilder::new(dir.clone(), PathBuf::from("app.log"))
+            .rotation(Rotation::AgeBased(RotationAge::Daily))
+            .time_zone(TimeZone::Fix {
+                offset_seconds: 5 * 3600 + 53 * 60 + 28,
+            })
+            .build();
+        assert!(built.is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
